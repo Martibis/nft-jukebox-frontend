@@ -270,15 +270,44 @@ async function rebuild() {
   // Play history: append just the new logs (a tiny block range any RPC
   // accepts); the full multi-million-block query only runs cold.
   const resolvePlays = async () => {
+    let plays;
     if (state?.plays?.length) {
-      const lastKnown = state.plays[state.plays.length - 1].startBlock;
-      const fresh = await fetchLogsRpc(lastKnown + 1);
-      return [
-        ...state.plays,
-        ...fresh.filter((play) => play.startBlock > lastKnown),
+      // A synthetic current play (no tx yet) must not become lastKnown —
+      // the real NFTPlayed log lives at that same startBlock.
+      const lastLogged = [...state.plays].reverse().find((play) => play.txHash);
+      if (lastLogged) {
+        const lastKnown = lastLogged.startBlock;
+        const fresh = await fetchLogsRpc(lastKnown + 1);
+        plays = [
+          ...state.plays.filter(
+            (play) => play.txHash && play.startBlock <= lastKnown
+          ),
+          ...fresh.filter((play) => play.startBlock > lastKnown),
+        ];
+      } else {
+        plays = await fetchAllPlays();
+      }
+    } else {
+      plays = await fetchAllPlays();
+    }
+
+    // Logs can lag the contract by a few seconds. The archive drops the
+    // last play as "still on stage", so a missing current entry hides the
+    // piece that just left. Seed it from contract state until the log lands.
+    const currentStart = startBlock.toNumber();
+    if (!plays.some((play) => play.startBlock === currentStart)) {
+      plays = [
+        ...plays.filter((play) => play.startBlock < currentStart),
+        {
+          player,
+          nftContract,
+          tokenId: tokenId.toString(),
+          startBlock: currentStart,
+          txHash: null,
+        },
       ];
     }
-    return fetchAllPlays();
+    return plays;
   };
 
   // The three network-bound chains are independent — run them concurrently

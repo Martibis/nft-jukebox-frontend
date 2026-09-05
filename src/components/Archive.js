@@ -103,66 +103,97 @@ const Archive = () => {
 
   useEffect(() => {
     let cancelled = false;
-    let timer = null;
+    let loadTimer = null;
+    let syncTimer = null;
     let newestKnown = 0; // startBlock of the newest play in our list
     let stageStart = 0; // startBlock the stage says is current
-    let syncedFor = 0; // guard: one fresh refetch per detected mismatch
+    let latestPlays = [];
+    let fetchId = 0;
+    let syncing = false;
+    let syncTries = 0;
 
-    // The CDN can serve a stale play list right after a stage change; the
-    // stage snapshot tells us the current startBlock, so a list that
-    // doesn't contain it yet is stale — refetch past the CDN once.
-    const maybeSync = () => {
+    // Drop the live piece by startBlock, not by "last row". A stale list
+    // still ends with the piece that just left; slicing that off is what
+    // hid it until a full refresh.
+    const apply = (plays) => {
+      latestPlays = plays;
+      newestKnown = plays.length ? plays[plays.length - 1].startBlock : 0;
+      const currentStart = stageStart || newestKnown;
+      const timeline = plays.filter((play) => play.startBlock <= currentStart);
       if (
-        !stageStart ||
-        !newestKnown ||
-        stageStart <= newestKnown ||
-        syncedFor === stageStart
+        currentStart &&
+        !timeline.some((play) => play.startBlock === currentStart)
       ) {
+        timeline.push({ startBlock: currentStart, txHash: null });
+      }
+      const previous = timeline.slice(0, -1).map((play, i) => {
+        const next = timeline[i + 1];
+        const blocksHeld = next.startBlock - play.startBlock;
+        return {
+          ...play,
+          blocksHeld,
+          earned: 120 * blocksHeld,
+          // The $JUKE payout is lazy — it lands in the tx of the play that
+          // took this piece off the stage.
+          payoutTxHash: next.txHash || null,
+        };
+      });
+      setEntries(previous.reverse());
+    };
+
+    // Ignore an in-flight stale /api/plays if a newer fresh=1 already landed.
+    const accept = () => {
+      const id = ++fetchId;
+      return (plays) => {
+        if (cancelled || id !== fetchId) return;
+        apply(plays);
+        maybeSync();
+      };
+    };
+
+    const maybeSync = () => {
+      if (!stageStart || newestKnown >= stageStart || syncing || syncTries >= 5) {
         return;
       }
-      syncedFor = stageStart;
+      syncing = true;
+      syncTries += 1;
       refreshPlays()
-        .then((plays) => !cancelled && apply(plays))
-        .catch(() => {
-          /* keep the current list */
+        .then(accept())
+        .catch(() => {})
+        .finally(() => {
+          syncing = false;
+          if (!cancelled && stageStart > newestKnown && syncTries < 5) {
+            syncTimer = setTimeout(maybeSync, 2000);
+          }
         });
     };
 
-    const apply = (plays) => {
-      newestKnown = plays.length ? plays[plays.length - 1].startBlock : 0;
-      // Every play except the current one (last), most recent first.
-      // Blocks held = until the next play's start block.
-      const previous = plays.slice(0, -1).map((play, i) => ({
-        ...play,
-        blocksHeld: plays[i + 1].startBlock - play.startBlock,
-        earned: 120 * (plays[i + 1].startBlock - play.startBlock),
-        // The $JUKE payout is lazy — it lands in the tx of the play that
-        // took this piece off the stage.
-        payoutTxHash: plays[i + 1].txHash || null,
-      }));
-      setEntries(previous.reverse());
+    const setStageStart = (startBlock) => {
+      if (!startBlock || startBlock <= stageStart) return;
+      stageStart = startBlock;
+      syncTries = 0;
+      if (latestPlays.length) apply(latestPlays);
       maybeSync();
     };
 
-    // Track what the stage says is current (published by JukeBoxInterface)
-    const onNowPlaying = (e) => {
-      const startBlock = e?.detail?.startBlock;
-      if (startBlock && startBlock > stageStart) {
-        stageStart = startBlock;
-        maybeSync();
-      }
-    };
+    const onNowPlaying = (e) => setStageStart(e?.detail?.startBlock);
     window.addEventListener("now-playing", onNowPlaying);
+
+    // In case the stage event fired before this listener attached.
+    fetch("/api/now-playing")
+      .then((response) => response.json())
+      .then((snap) => !cancelled && setStageStart(snap?.startBlock))
+      .catch(() => {});
 
     // A transient /api/plays failure shouldn't hide the archive for the
     // whole session — retry a few times with backoff before giving up.
     const load = (attempt = 0) => {
       getPlays()
-        .then((plays) => !cancelled && apply(plays))
+        .then(accept())
         .catch(() => {
           if (cancelled) return;
           if (attempt < 3) {
-            timer = setTimeout(() => load(attempt + 1), 4000 * (attempt + 1));
+            loadTimer = setTimeout(() => load(attempt + 1), 4000 * (attempt + 1));
           } else {
             setEntries([]);
           }
@@ -170,21 +201,16 @@ const Archive = () => {
     };
     load();
 
-    // When the stage changes hands, the finished piece belongs in the
-    // archive. The server state is already rebuilt by the time this event
-    // fires, and refreshPlays bypasses the CDN — refetch right away.
     const onStageChange = () => {
-      refreshPlays()
-        .then((plays) => !cancelled && apply(plays))
-        .catch(() => {
-          /* keep the current list */
-        });
+      syncTries = 0;
+      refreshPlays().then(accept()).catch(() => {});
     };
     window.addEventListener("jukebox-plays-changed", onStageChange);
 
     return () => {
       cancelled = true;
-      clearTimeout(timer);
+      clearTimeout(loadTimer);
+      clearTimeout(syncTimer);
       window.removeEventListener("now-playing", onNowPlaying);
       window.removeEventListener("jukebox-plays-changed", onStageChange);
     };
