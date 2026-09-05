@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { fetchFromGateways } from "@/lib/jukebox";
 import { validateTarget } from "@/lib/urlGuard";
 
 export const dynamic = "force-dynamic";
@@ -34,12 +35,11 @@ async function proxy(request, method) {
   outgoingHeaders.set("accept-encoding", "identity");
 
   try {
-    const upstreamResponse = await fetch(url.toString(), {
-      method,
-      headers: outgoingHeaders,
-      redirect: "follow",
-      cache: "no-store",
-    });
+    const { response: upstreamResponse, url: fetchedUrl } =
+      await fetchFromGateways(url.toString(), {
+        method,
+        headers: outgoingHeaders,
+      });
 
     const headers = new Headers(upstreamResponse.headers);
     headers.set("Access-Control-Allow-Origin", "*");
@@ -53,8 +53,8 @@ async function proxy(request, method) {
     // browsers and the CDN can cache it forever.
     if (
       upstreamResponse.ok &&
-      (/\/ipfs\//i.test(url.toString()) ||
-        /(^|\.)arweave\.net$/i.test(url.hostname))
+      (/\/ipfs\//i.test(fetchedUrl) ||
+        /(^|\.)arweave\.net$/i.test(new URL(fetchedUrl).hostname))
     ) {
       headers.set("Cache-Control", "public, max-age=31536000, immutable");
     }

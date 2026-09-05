@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import sharp from "sharp";
+import { fetchFromGateways } from "@/lib/jukebox";
 import { validateTarget } from "@/lib/urlGuard";
 
 export const dynamic = "force-dynamic";
@@ -70,14 +71,10 @@ export async function GET(request) {
   }
 
   try {
-    const upstream = await fetch(url.toString(), {
-      headers: { "accept-encoding": "identity" },
-      redirect: "follow",
-      cache: "no-store",
-    });
-    if (!upstream.ok) {
-      return proxyRedirect(request, target);
-    }
+    const { response: upstream, url: fetchedUrl } = await fetchFromGateways(
+      url.toString(),
+      { headers: { "accept-encoding": "identity" } }
+    );
 
     const type = (upstream.headers.get("content-type") || "")
       .split(";")[0]
@@ -85,13 +82,15 @@ export async function GET(request) {
       .toLowerCase();
 
     // SVGs are already tiny vectors; non-images aren't ours to compress.
+    // Redirect to the gateway that actually answered, not the original
+    // (often dead) URL from metadata.
     if (!type.startsWith("image/") || type === "image/svg+xml") {
-      return proxyRedirect(request, target);
+      return proxyRedirect(request, fetchedUrl);
     }
 
     const source = Buffer.from(await upstream.arrayBuffer());
     if (source.length > MAX_SOURCE_BYTES) {
-      return proxyRedirect(request, target);
+      return proxyRedirect(request, fetchedUrl);
     }
 
     // animated: keeps GIF/WebP animations intact in the output. PNG can't
@@ -116,6 +115,9 @@ export async function GET(request) {
       },
     });
   } catch (_) {
-    return proxyRedirect(request, target);
+    return NextResponse.json(
+      { error: "Upstream fetch failed" },
+      { status: 502 }
+    );
   }
 }

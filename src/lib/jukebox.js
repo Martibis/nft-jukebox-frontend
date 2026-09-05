@@ -125,11 +125,13 @@ export const refreshPlays = () => {
   return playsPromise;
 };
 
-// Free public gateways, in order of preference. cloudflare-ipfs.com no
-// longer exists; these are the maintained ones.
+// Free public gateways, in order of preference. ipfs.io / dweb.link now
+// rate-limit hotlink traffic (429) and redirect browsers to a service
+// worker at inbrowser.link, so they are no longer usable as fetch backends.
 const IPFS_GATEWAYS = [
-  "https://ipfs.io/ipfs/",
-  "https://dweb.link/ipfs/",
+  "https://ipfs.filebase.io/ipfs/",
+  "https://4everland.io/ipfs/",
+  "https://ipfs.orbitor.dev/ipfs/",
   "https://gateway.pinata.cloud/ipfs/",
 ];
 
@@ -176,6 +178,30 @@ export const thumbUrl = (uri, width = 512) => {
 // browser everything goes through /api/proxy.
 const probeUrl = (candidate) =>
   typeof window === "undefined" ? candidate : wrapWithProxy(candidate);
+
+// First 2xx/304 from the candidate list. Used by the server proxy/thumb
+// routes so an image whose metadata still points at ipfs.io can still
+// load from Filebase / 4everland / Pinata / etc.
+export const fetchFromGateways = async (uri, init = {}) => {
+  let lastError = null;
+  for (const candidate of httpCandidates(uri)) {
+    try {
+      const response = await fetch(candidate, {
+        redirect: "follow",
+        cache: "no-store",
+        ...init,
+        signal: init.signal ?? AbortSignal.timeout(8_000),
+      });
+      if (response.ok || response.status === 304) {
+        return { response, url: candidate };
+      }
+      lastError = new Error("HTTP " + response.status);
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError || new Error("Fetch failed");
+};
 
 // Fetch JSON from a URI, walking the gateway candidates until one responds.
 export const fetchJson = async (uri) => {
