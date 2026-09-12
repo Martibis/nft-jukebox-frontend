@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 
 import ModelViewer from "./ModelViewer";
-import { thumbUrl, isSafeType } from "@/lib/jukebox";
+import { thumbUrl, isSafeType, wrapWithProxy } from "@/lib/jukebox";
 
 // Renders the piece on stage. All data comes from /api/now-playing (the
 // server-side stage cache) — the browser makes zero chain calls here.
@@ -23,6 +23,7 @@ const JukeBoxInterface = ({ autoRefresh = false }) => {
   const [animMedia, setAnimMedia] = useState(null); // { url, type }
   const [showAnim, setShowAnim] = useState(false);
   const [mediaFailed, setMediaFailed] = useState(false);
+  const [useDirectProxy, setUseDirectProxy] = useState(false);
   const [name, setName] = useState("");
   const [nftContract, setNftContract] = useState("");
   const [tokenId, setTokenId] = useState("");
@@ -50,6 +51,7 @@ const JukeBoxInterface = ({ autoRefresh = false }) => {
     setStaticMedia(snap.staticMedia || null);
     setAnimMedia(snap.animMedia || null);
     setMediaFailed(!snap.staticMedia && !snap.animMedia);
+    setUseDirectProxy(false);
     // Still image is the default view; code-free media (video/audio/3D) may
     // play directly when there's no still. HTML always stays behind a click.
     setShowAnim(
@@ -206,10 +208,19 @@ const JukeBoxInterface = ({ autoRefresh = false }) => {
     const kind = media.type;
 
     if (kind.startsWith("image/")) {
+      const src = media.origin
+        ? useDirectProxy
+          ? wrapWithProxy(media.origin)
+          : thumbUrl(media.origin, 1024)
+        : media.url;
       return (
         <img
-          src={media.origin ? thumbUrl(media.origin, 1024) : media.url}
+          src={src}
           alt={name || "NFT artwork currently on view"}
+          onError={() => {
+            if (media.origin && !useDirectProxy) setUseDirectProxy(true);
+            else setMediaFailed(true);
+          }}
         />
       );
     }
@@ -279,6 +290,10 @@ const JukeBoxInterface = ({ autoRefresh = false }) => {
   };
 
   const active = showAnim && animMedia ? animMedia : staticMedia;
+  // HTML/PDF must never auto-embed: a mis-typed still would skip object-fit,
+  // and the comment below ("only after a click") was already the policy.
+  const canRender =
+    active && (isSafeType(active.type) || showAnim);
 
   return (
     <div className="nft-renderer">
@@ -288,9 +303,9 @@ const JukeBoxInterface = ({ autoRefresh = false }) => {
           style={{ backgroundImage: `url("${ambientUrl}")` }}
         />
       ) : null}
-      {active ? (
+      {canRender ? (
         <div className="content-card">{renderContent(active)}</div>
-      ) : animMedia ? (
+      ) : active || animMedia ? (
         <div className="interactive-gate">
           <p>
             This piece is interactive code. It runs sandboxed, and only when
@@ -301,7 +316,7 @@ const JukeBoxInterface = ({ autoRefresh = false }) => {
             className="media-toggle inline"
             onClick={() => setShowAnim(true)}
           >
-            ▶ {animationLabel(animMedia.type)}
+            ▶ {animationLabel((animMedia || active).type)}
           </button>
         </div>
       ) : mediaFailed ? (

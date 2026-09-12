@@ -5,6 +5,7 @@ import {
   rpcRequest,
   rpcBatchRequest,
   fetchJson,
+  resolveMedia,
   resolveMediaPair,
 } from "@/lib/jukebox";
 
@@ -352,13 +353,51 @@ async function rebuild() {
   console.log("stage rebuild:", timings.join(", "));
 }
 
+// A still image hosted at an extensionless gateway URL can be cached as
+// text/html when HEAD fails. That frames it in an iframe instead of
+// object-fit, so re-sniff once while the same piece is still on view.
+const looksLikeGuessedHtml = (media) => {
+  if (!media || media.type !== "text/html") return false;
+  const src = media.origin || media.url || "";
+  try {
+    return !/\.html?(?:$|[?#])/i.test(new URL(src).pathname);
+  } catch (_) {
+    return true;
+  }
+};
+
+async function rescueMisclassifiedMedia() {
+  if (!state?.nowPlaying || state.mediaRescueAttempted) return;
+  const { staticMedia, animMedia } = state.nowPlaying;
+  if (!looksLikeGuessedHtml(staticMedia) && !looksLikeGuessedHtml(animMedia)) {
+    return;
+  }
+  state.mediaRescueAttempted = true;
+
+  const updates = {};
+  if (looksLikeGuessedHtml(staticMedia) && staticMedia.origin) {
+    const rescued = await resolveMedia(staticMedia.origin);
+    if (rescued) updates.staticMedia = rescued;
+  }
+  if (looksLikeGuessedHtml(animMedia) && animMedia.origin) {
+    const rescued = await resolveMedia(animMedia.origin);
+    if (rescued) updates.animMedia = rescued;
+  }
+  if (Object.keys(updates).length) {
+    state.nowPlaying = { ...state.nowPlaying, ...updates };
+  }
+}
+
 /* ------------------------------- Public API ------------------------------ */
 
 export async function getStageState({ fresh = false } = {}) {
   const now = Date.now();
 
   const gate = fresh ? FRESH_INTERVAL_MS : CHECK_INTERVAL_MS;
-  if (state && now - state.checkedAt < gate && !building) return state;
+  if (state && now - state.checkedAt < gate && !building) {
+    await rescueMisclassifiedMedia();
+    return state;
+  }
 
   if (!building) {
     if (state) state.checkedAt = now; // even a failed probe waits 4s to retry
@@ -386,6 +425,7 @@ export async function getStageState({ fresh = false } = {}) {
             .decodeFunctionResult("startBlock", probeResult)[0]
             .toNumber();
           if (probe === state.nowPlaying.startBlock) {
+            await rescueMisclassifiedMedia();
             return state; // unchanged — cache stays valid
           }
         }
@@ -412,6 +452,7 @@ export async function getStageState({ fresh = false } = {}) {
   // the background; cold visitors wait for the first build.
   if (state) {
     building.catch(() => {});
+    await rescueMisclassifiedMedia();
     return state;
   }
   return building;

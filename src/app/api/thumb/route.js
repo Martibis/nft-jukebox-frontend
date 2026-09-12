@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import sharp from "sharp";
-import { fetchFromGateways } from "@/lib/jukebox";
+import { fetchFromGateways, sniffMimeFromPrefix } from "@/lib/jukebox";
 import { validateTarget } from "@/lib/urlGuard";
 
 export const dynamic = "force-dynamic";
@@ -76,20 +76,25 @@ export async function GET(request) {
       { headers: { "accept-encoding": "identity" } }
     );
 
-    const type = (upstream.headers.get("content-type") || "")
+    const headerType = (upstream.headers.get("content-type") || "")
       .split(";")[0]
       .trim()
       .toLowerCase();
+
+    const source = Buffer.from(await upstream.arrayBuffer());
+    if (source.length > MAX_SOURCE_BYTES) {
+      return proxyRedirect(request, fetchedUrl);
+    }
+
+    // Gateways often report text/html on the first hop for a still image.
+    // Trust the bytes when they disagree with the header.
+    const sniffed = sniffMimeFromPrefix(source.subarray(0, 256));
+    const type = sniffed || headerType;
 
     // SVGs are already tiny vectors; non-images aren't ours to compress.
     // Redirect to the gateway that actually answered, not the original
     // (often dead) URL from metadata.
     if (!type.startsWith("image/") || type === "image/svg+xml") {
-      return proxyRedirect(request, fetchedUrl);
-    }
-
-    const source = Buffer.from(await upstream.arrayBuffer());
-    if (source.length > MAX_SOURCE_BYTES) {
       return proxyRedirect(request, fetchedUrl);
     }
 

@@ -273,6 +273,156 @@ export const isSafeType = (type) =>
     type.startsWith(prefix)
   );
 
+const hasHtmlExtension = (url) => {
+  try {
+    return /\.html?(?:$|[?#])/i.test(new URL(url).pathname);
+  } catch (_) {
+    return false;
+  }
+};
+
+// HEAD is flaky on IPFS/Arweave (timeouts, 302 pages that report text/html).
+// A few prefix bytes are enough to tell a JPEG from a generative HTML page.
+export const sniffMimeFromPrefix = (bytes) => {
+  if (!bytes || bytes.length < 3) return null;
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (
+    bytes.length >= 4 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  ) {
+    return "image/png";
+  }
+  if (
+    bytes.length >= 4 &&
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38
+  ) {
+    return "image/gif";
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[4] === 0x66 &&
+    bytes[5] === 0x74 &&
+    bytes[6] === 0x79 &&
+    bytes[7] === 0x70
+  ) {
+    const brand = String.fromCharCode(
+      bytes[8],
+      bytes[9],
+      bytes[10],
+      bytes[11]
+    ).toLowerCase();
+    if (brand === "avif" || brand === "avis" || brand === "mif1") {
+      return "image/avif";
+    }
+    return "video/mp4";
+  }
+  if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf) {
+    return "video/webm";
+  }
+  if (
+    bytes.length >= 4 &&
+    bytes[0] === 0x67 &&
+    bytes[1] === 0x6c &&
+    bytes[2] === 0x54 &&
+    bytes[3] === 0x46
+  ) {
+    return "model/gltf-binary";
+  }
+
+  const head = new TextDecoder("utf-8", { fatal: false })
+    .decode(bytes.subarray(0, Math.min(bytes.length, 256)))
+    .replace(/^\uFEFF/, "")
+    .trimStart()
+    .toLowerCase();
+  if (head.startsWith("<svg") || (head.startsWith("<?xml") && head.includes("<svg"))) {
+    return "image/svg+xml";
+  }
+  if (
+    head.startsWith("<!doctype html") ||
+    head.startsWith("<html") ||
+    head.startsWith("<head") ||
+    head.startsWith("<body") ||
+    head.startsWith("<script") ||
+    head.startsWith("<canvas")
+  ) {
+    return "text/html";
+  }
+  return null;
+};
+
+const readPrefix = async (url, n = 256) => {
+  const response = await fetch(probeUrl(url), {
+    headers: { Range: `bytes=0-${n - 1}` },
+    signal: AbortSignal.timeout(6_000),
+  });
+  if (!response.ok && response.status !== 206) return null;
+  if (!response.body) {
+    const buffer = new Uint8Array(await response.arrayBuffer());
+    return buffer.subarray(0, n);
+  }
+
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (total < n) {
+      const { done, value } = await reader.read();
+      if (done || !value) break;
+      chunks.push(value);
+      total += value.length;
+    }
+  } finally {
+    try {
+      reader.cancel();
+    } catch (_) {
+      /* already closed */
+    }
+  }
+
+  const prefix = new Uint8Array(Math.min(total, n));
+  let offset = 0;
+  for (const chunk of chunks) {
+    const take = Math.min(chunk.length, n - offset);
+    prefix.set(chunk.subarray(0, take), offset);
+    offset += take;
+    if (offset >= n) break;
+  }
+  return prefix;
+};
+
+const headerMimeLooksTrusted = (mimeType, url) => {
+  if (!mimeType) return false;
+  if (mimeType.endsWith("/octet-stream") || mimeType === "text/plain") {
+    return false;
+  }
+  // Arweave/IPFS often answer the first hop (or a failed HEAD) as text/html
+  // even when the bytes are a still image. Only trust HTML when the path
+  // actually says so — otherwise sniff.
+  if (mimeType === "text/html" && !hasHtmlExtension(url)) return false;
+  return true;
+};
+
 // Resolve a metadata URI to { url, type, origin? }, or null if it can't be
 // trusted. The returned url is what the browser should render (proxied,
 // except HTML which needs its real origin for relative assets).
@@ -308,6 +458,7 @@ export const resolveMedia = async (uri) => {
     try {
       const response = await fetch(probeUrl(candidate), {
         method: "HEAD",
+        redirect: "follow",
         signal: AbortSignal.timeout(6_000),
       });
       if (response.ok) {
@@ -325,10 +476,26 @@ export const resolveMedia = async (uri) => {
 
   if (!chosenUrl) chosenUrl = candidates[0];
 
-  if (!mimeType || mimeType.endsWith("/octet-stream")) {
-    // Assume interactive HTML if nothing else fits — most generative
-    // pieces are extensionless HTML pages behind a gateway.
-    mimeType = guessMimeFromUrl(chosenUrl) || mimeType || "text/html";
+  const extensionMime = guessMimeFromUrl(chosenUrl);
+  const headTrusted = headerMimeLooksTrusted(mimeType, chosenUrl);
+
+  // A .png/.html path plus a matching header is enough. Extensionless
+  // gateway URLs lie on HEAD too often to skip the byte peek.
+  if (!extensionMime || !headTrusted) {
+    let sniffed = null;
+    try {
+      sniffed = sniffMimeFromPrefix(await readPrefix(chosenUrl));
+    } catch (_) {
+      /* fall through to extension / image default */
+    }
+    // Stills are the common case. Keep HTML only when the bytes (or a
+    // .html path) actually say so — a guessed webpage frames the piece
+    // in an iframe and skips object-fit.
+    mimeType =
+      sniffed ||
+      extensionMime ||
+      (headTrusted ? mimeType : null) ||
+      "image/jpeg";
   }
 
   // HTML must keep its real origin so its relative scripts/assets resolve;
