@@ -8,20 +8,24 @@ import {
   resolveMedia,
   resolveMediaPair,
 } from "@/lib/jukebox";
+import knownPlays from "@/data/plays.json";
 
 // Single server-side source of truth for everything the frontend shows:
 // the piece currently on stage (with resolved media) plus the full play
-// history. Built from chain once, then kept fresh with one cheap
+// history. Built once per server instance, then kept fresh with one cheap
 // startBlock() probe at most every CHECK_INTERVAL_MS — no matter how many
 // visitors are hitting the API routes. A full rebuild (metadata fetch,
 // media resolution, incremental log append) only runs when the probe says
 // the stage actually changed hands.
 
-const DEPLOY_BLOCK = 18661907;
 const CHECK_INTERVAL_MS = 4_000;
 // A just-confirmed play (fresh=1) may bypass the normal gate, but still at
 // most once per second so the endpoint can't be abused into an RPC firehose.
 const FRESH_INTERVAL_MS = 1_000;
+// When new plays couldn't be loaded, try again this often.
+const HISTORY_RETRY_MS = 30_000;
+// Far more plays than ever happen between two snapshots of plays.json.
+const MAX_WALK_STEPS = 100;
 
 const jukeInterface = new ethers.utils.Interface([
   "function nowPlaying() view returns (string)",
@@ -33,7 +37,7 @@ const jukeInterface = new ethers.utils.Interface([
 ]);
 const PLAY_TOPIC = jukeInterface.getEventTopic("NFTPlayed");
 
-let state = null; // { checkedAt, currentBlock, nowPlaying, plays }
+let state = null; // { checkedAt, currentBlock, nowPlaying, plays, historyRetryAt }
 let building = null; // in-flight refresh promise (stampede guard)
 
 async function withRpcs(fn) {
@@ -164,47 +168,95 @@ const parseLogs = (logs) =>
     })
     .sort((a, b) => a.startBlock - b.startBlock);
 
-const fetchLogsRpc = (fromBlock) =>
-  withRpcs(async (rpc) => {
-    const logs = await rpcRequest(rpc, "eth_getLogs", [
-      {
-        address: JUKE_TOKEN,
-        fromBlock: "0x" + fromBlock.toString(16),
-        toBlock: "latest",
-        topics: [PLAY_TOPIC],
-      },
-    ]);
-    return parseLogs(logs);
-  });
-
-// Blockscout's indexer serves the full history for free; free RPCs reject
-// the ~5M-block range that the cold-start query needs.
-async function fetchLogsBlockscout() {
-  const url =
-    "https://eth.blockscout.com/api?module=logs&action=getLogs" +
-    `&fromBlock=${DEPLOY_BLOCK}&toBlock=latest` +
-    `&address=${JUKE_TOKEN}&topic0=${PLAY_TOPIC}`;
-  const response = await fetch(url, { cache: "no-store" });
-  if (!response.ok) throw new Error("HTTP " + response.status);
-  const json = await response.json();
-  if (json.message === "No records found") return [];
-  if (!Array.isArray(json.result)) {
-    throw new Error("Blockscout error: " + json.message);
+// Every play up to the last snapshot ships with the site (plays never change
+// once mined), so a cold start only has to look up what came after it.
+//
+// The contract remembers when the current play started, and its state one
+// block earlier says when the play before that started. Stepping back like
+// this needs only single-block queries, which free RPCs accept. Don't replace
+// it with one big log query: they reject the range, and cloudflare-eth.com
+// answers but silently leaves out the newest plays.
+async function walkBackPlays(currentStart, lastKnown) {
+  const found = [];
+  let block = currentStart;
+  for (let step = 0; block > lastKnown; step++) {
+    if (step >= MAX_WALK_STEPS) throw new Error("Too many plays to walk back");
+    const at = "0x" + block.toString(16);
+    const { plays, previous } = await withRpcs(async (rpc) => {
+      const [logs, before] = await rpcBatchRequest(rpc, [
+        {
+          method: "eth_getLogs",
+          params: [
+            { address: JUKE_TOKEN, fromBlock: at, toBlock: at, topics: [PLAY_TOPIC] },
+          ],
+        },
+        {
+          method: "eth_call",
+          params: [
+            {
+              to: JUKE_TOKEN,
+              data: jukeInterface.encodeFunctionData("startBlock"),
+            },
+            "0x" + (block - 1).toString(16),
+          ],
+        },
+      ]);
+      // An RPC that lags behind has no log yet: let the next one try.
+      if (!logs.length) throw new Error("No play found at block " + block);
+      return {
+        plays: parseLogs(logs),
+        previous: jukeInterface
+          .decodeFunctionResult("startBlock", before)[0]
+          .toNumber(),
+      };
+    });
+    if (previous >= block) throw new Error("Play history does not go back");
+    found.unshift(...plays);
+    block = previous;
   }
-  return parseLogs(json.result);
+  return found;
 }
 
-// Cold start only. With a keyed endpoint the direct chain query comes
-// first; otherwise Blockscout is the only free source for the full range.
-async function fetchAllPlays() {
-  const order = process.env.ETHEREUM_RPC_URL
-    ? [() => fetchLogsRpc(DEPLOY_BLOCK), fetchLogsBlockscout]
-    : [fetchLogsBlockscout, () => fetchLogsRpc(DEPLOY_BLOCK)];
+// Full history up to the current play. Never throws: the piece on stage must
+// not disappear because its history can't be loaded. `complete` is false when
+// newer plays are missing, so the caller can try again later.
+async function loadPlays(current) {
+  // Plays without a tx are placeholders (see below), so they don't count.
+  const known = (state?.plays || knownPlays).filter(
+    (play) => play.txHash && play.startBlock <= current.startBlock
+  );
+  const lastKnown = known.length ? known[known.length - 1].startBlock : 0;
+
+  let fresh = [];
   try {
-    return await order[0]();
-  } catch (_) {
-    return await order[1]();
+    fresh = await walkBackPlays(current.startBlock, lastKnown);
+  } catch (error) {
+    console.error("play history incomplete:", error.message);
   }
+
+  const plays = [...known, ...fresh];
+  const complete = plays.some((play) => play.startBlock === current.startBlock);
+  // The archive drops the last play as "still on stage", so a missing current
+  // entry hides the piece that just left. Stand in for it until its log loads.
+  if (!complete) plays.push({ ...current, txHash: null });
+  return { plays, complete };
+}
+
+const historyRetryTime = (complete) =>
+  complete ? null : Date.now() + HISTORY_RETRY_MS;
+
+async function retryHistory() {
+  if (!state.historyRetryAt || Date.now() < state.historyRetryAt) return;
+  const { nftContract, tokenId, startBlock, playerAddress } = state.nowPlaying;
+  const { plays, complete } = await loadPlays({
+    player: playerAddress,
+    nftContract,
+    tokenId,
+    startBlock,
+  });
+  state.plays = plays;
+  state.historyRetryAt = historyRetryTime(complete);
+  resolvePlayerNames();
 }
 
 /* --------------------------------- Rebuild ------------------------------- */
@@ -268,60 +320,30 @@ async function rebuild() {
     return { metadata, ...media };
   };
 
-  // Play history: append just the new logs (a tiny block range any RPC
-  // accepts); the full multi-million-block query only runs cold.
-  const resolvePlays = async () => {
-    let plays;
-    if (state?.plays?.length) {
-      // A synthetic current play (no tx yet) must not become lastKnown —
-      // the real NFTPlayed log lives at that same startBlock.
-      const lastLogged = [...state.plays].reverse().find((play) => play.txHash);
-      if (lastLogged) {
-        const lastKnown = lastLogged.startBlock;
-        const fresh = await fetchLogsRpc(lastKnown + 1);
-        plays = [
-          ...state.plays.filter(
-            (play) => play.txHash && play.startBlock <= lastKnown
-          ),
-          ...fresh.filter((play) => play.startBlock > lastKnown),
-        ];
-      } else {
-        plays = await fetchAllPlays();
-      }
-    } else {
-      plays = await fetchAllPlays();
-    }
-
-    // Logs can lag the contract by a few seconds. The archive drops the
-    // last play as "still on stage", so a missing current entry hides the
-    // piece that just left. Seed it from contract state until the log lands.
-    const currentStart = startBlock.toNumber();
-    if (!plays.some((play) => play.startBlock === currentStart)) {
-      plays = [
-        ...plays.filter((play) => play.startBlock < currentStart),
-        {
-          player,
-          nftContract,
-          tokenId: tokenId.toString(),
-          startBlock: currentStart,
-          txHash: null,
-        },
-      ];
-    }
-    return plays;
-  };
-
-  // The three network-bound chains are independent — run them concurrently
+  // The two network-bound chains are independent — run them concurrently
   // to keep the cold build well under serverless time limits.
-  const [{ metadata, staticMedia, animMedia }, plays] = await Promise.all([
+  const [
+    { metadata, staticMedia, animMedia },
+    { plays, complete },
+  ] = await Promise.all([
     timed("piece", resolvePiece(), timings),
-    timed("plays", resolvePlays(), timings),
+    timed(
+      "plays",
+      loadPlays({
+        player,
+        nftContract,
+        tokenId: tokenId.toString(),
+        startBlock: startBlock.toNumber(),
+      }),
+      timings
+    ),
   ]);
 
   state = {
     checkedAt: Date.now(),
     currentBlock,
     plays,
+    historyRetryAt: historyRetryTime(complete),
     nowPlaying: {
       name: metadata?.name || null,
       nftContract,
@@ -425,7 +447,7 @@ export async function getStageState({ fresh = false } = {}) {
             .decodeFunctionResult("startBlock", probeResult)[0]
             .toNumber();
           if (probe === state.nowPlaying.startBlock) {
-            await rescueMisclassifiedMedia();
+            await Promise.all([rescueMisclassifiedMedia(), retryHistory()]);
             return state; // unchanged — cache stays valid
           }
         }
